@@ -2,6 +2,9 @@ import fsPromises from "node:fs/promises";
 import fs from "node:fs";
 import http from "http";
 import {Buffer} from "buffer"
+import { exec } from 'child_process';
+import { promisify } from 'util';
+import path from 'path';
 
 // Specify the path to your folder containing the reMarkable content
 const folderPath = "./raw/xochitl";
@@ -49,50 +52,78 @@ const getDocs = async () => {
   return docs;
 };
 
+// Convert exec to a promise to use with await
+const execPromise = promisify(exec);
+
 const downloadDoc = async (id, folder, metadata) => {
-  const url = `http://10.11.99.1/download/${id}/rmdoc`;
+  const url = `http://10.11.99.1/download/${id}/pdf`;
+  
+  // 1. Setup paths exactly as you had them
   const traceFilepath = `./documents/${folder}${id}.txt`;
+  
+  // 2. Trace Check: Skip if we processed this ID before
   if (fs.existsSync(traceFilepath)) {
     console.log(`Trace already exists. Skipping ${folder}${id}`);
-    return;
+    return; 
   } else {
-    console.log(`New file \"${metadata.visibleName}\" ${id}`);
+    console.log(`New file "${metadata.visibleName}" ${id}`);
   }
 
-  return new Promise((resolve, reject) =>
-    http
-      .get(url, {}, (res) => {
-        if (res.statusCode === 200) {
-          const filename =`${metadata.visibleName.replaceAll("/", "_")}.pdf`
-          const filepath = folder
-            ? `./documents/${folder}${filename}`
-            : `./documents/${filename}`;
+  // 3. Construct the PDF filename/path
+  const filename = `${metadata.visibleName.replaceAll("/", "_")}.pdf`;
+  const filepath = folder
+    ? `./documents/${folder}${filename}`
+    : `./documents/${filename}`;
 
-          console.log(`Adding ${filepath}`);
+  console.log(`Adding ${filepath}`);
 
-          if (fs.existsSync(filepath)) {
-            reject("File has already been downloaded.");
-          }
+  // 4. Safety Check: Don't overwrite existing PDF
+  if (fs.existsSync(filepath)) {
+    const errorMsg = "File has already been downloaded.";
+    console.log(errorMsg);
+    // Optional: write trace here if you want to mark it as done? 
+    // For now I'll just throw to match your original reject behavior.
+    throw new Error(errorMsg);
+  }
 
-          const fileStream = fs.createWriteStream(filepath);
-          res.pipe(fileStream);
-          fileStream.on("finish", () => {
-            fileStream.close();
-            console.log(`Complete`);
-            console.log("---");
-            fs.writeFileSync(traceFilepath, JSON.stringify(metadata));
-            resolve(filename);
-          });
-        } else {
-          const msg = `Request Failed. Status Code: ${res.statusCode} !!`;
-          fs.writeFileSync(traceFilepath, msg);
-          reject(msg);
-        }
-      })
-      .on("error", (e) => {
-        reject(`Got error: ${e.message} !!`);
-      })
-  ).catch((error) => console.log(error));
+  // 5. Build the Curl Command
+  // -s: Silent mode (no progress bar)
+  // -L: Follow redirects
+  // -f: Fail on HTTP errors (404, 500) so we can catch them
+  // --create-dirs: Automatically creates the folder structure if missing
+  // -o: Output file path
+  // -H: Add User-Agent to mimic browser
+  const curlCommand = `curl -s -L -f --create-dirs -o "${filepath}" "${url}" \
+    -H "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"`;
+
+  try {
+    // 6. Execute Download
+    await execPromise(curlCommand);
+
+    // 7. Success Handling (Runs only if curl exit code is 0)
+    console.log(`Complete`);
+    console.log("---");
+    
+    // Write the trace file with metadata (Success case)
+    fs.writeFileSync(traceFilepath, JSON.stringify(metadata));
+    
+    return filename;
+
+  } catch (error) {
+    // 8. Error Handling
+    // If curl fails (e.g. 404 Not Found, or Network unreachable), it throws here.
+    
+    console.log(error);
+
+    // Create a meaningful error message
+    const msg = `Request Failed. Curl Exit Code: ${error.code || 'Unknown'} - ${error.message} !!`;
+    
+    // Write the error to the trace file (matching your original logic)
+    fs.writeFileSync(traceFilepath, msg);
+    
+    // Re-throw so the calling loop knows it failed
+    // throw new Error(`Got error: ${msg}`);
+  }
 };
 
 getDocs().then(async (docs) => {
